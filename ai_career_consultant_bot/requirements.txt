@@ -1,0 +1,35 @@
+# Core UI
+streamlit>=1.31.0
+
+# Environment Variables 
+python-dotenv>=1.0.0
+
+# LangChain 1.x (0.3.x series is the stable 1.x track) 
+langchain>=0.3.0,<1.0.0
+langchain-openai>=0.2.0
+langchain-community>=0.3.0
+langchain-text-splitters>=0.3.0
+langchain-core>=0.3.0
+
+#  OpenAI 
+openai>=1.12.0
+tiktoken>=0.6.0
+
+#  Vector Store
+faiss-cpu>=1.7.4
+
+# MCP Server (Hard Task) 
+mcp>=1.0.0
+
+# Analytics Dashboard
+plotly>=5.0.0
+
+# PDF Export (Optional - Enhancement) 
+reportlab>=4.0.0
+
+# Utilities
+pydantic>=2.6.1
+
+# Testing 
+pytest>=7.4.0
+pytest-cov>=4.1.0  # For coverage reports
