@@ -1,0 +1,1776 @@
+"""
+AI Career Consultant Bot - Improved Version
+LangChain 1.x | Streamlit | RAG + Tool Calling + Dark Analytics Dashboard + MCP
+
+IMPROVEMENTS:
+- Environment variable support (.env)
+- Document upload for custom knowledge base
+- Citation scores in sources
+- Conversation summarization for long chats
+- PDF export capability
+- User preferences persistence
+- Input sanitization for security
+- Vectorstore caching
+- Better error messages
+"""
+
+import streamlit as st
+import os
+import time
+from datetime import datetime
+import json
+from typing import List, Dict, Any
+import logging
+from collections import deque
+from dotenv import load_dotenv
+from io import BytesIO
+import sys
+
+# Retry decorator for OpenAI API calls
+def retry_on_error(max_attempts=3, delay=1.0):
+    """
+    Decorator to retry function on failure with exponential backoff.
+    
+    Args:
+        max_attempts: Maximum number of retry attempts
+        delay: Initial delay between retries (seconds)
+    """
+    def decorator(func):
+        def wrapper(*args, **kwargs):
+            last_exception = None
+            for attempt in range(max_attempts):
+                try:
+                    return func(*args, **kwargs)
+                except (ConnectionError, TimeoutError) as e:
+                    last_exception = e
+                    wait_time = delay * (2 ** attempt)
+                    logger.warning(f"[retry] Attempt {attempt + 1}/{max_attempts} failed: {e}. Retrying in {wait_time}s...")
+                    if attempt < max_attempts - 1:
+                        time.sleep(wait_time)
+                except (ValueError, TypeError, KeyError, json.JSONDecodeError) as e:
+                    # Don't retry on client errors
+                    logger.error(f"[retry] Client error (no retry): {e}")
+                    raise
+                except Exception as e:
+                    last_exception = e
+                    logger.error(f"[retry] Unexpected error on attempt {attempt + 1}/{max_attempts}: {e}")
+                    if attempt < max_attempts - 1:
+                        time.sleep(delay)
+            
+            # All retries failed
+            logger.error(f"[retry] All {max_attempts} attempts failed. Last error: {last_exception}")
+            raise last_exception
+        return wrapper
+    return decorator
+
+
+# LangChain imports - LangChain 1.x compatible
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from langchain_community.vectorstores import FAISS
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_core.tools import tool
+from langchain_core.messages import HumanMessage, AIMessage, SystemMessage, ToolMessage
+from langchain_core.documents import Document
+
+# PDF export
+try:
+    from reportlab.lib.pagesizes import letter
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
+    from reportlab.lib.units import inch
+    PDF_EXPORT_AVAILABLE = True
+except ImportError:
+    PDF_EXPORT_AVAILABLE = False
+
+# Load environment variables
+load_dotenv()
+
+# ── Logging ──────────────────────────────────────────────────────────────────
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# ============================================================================
+# CONFIGURATION CONSTANTS
+# ============================================================================
+
+# Rate limiting
+RATE_LIMIT_REQUESTS = 10
+RATE_LIMIT_WINDOW = 60  # seconds
+
+# Model costs per 1K tokens (USD)
+MODEL_COSTS = {
+    "gpt-4o":      {"input": 0.005,  "output": 0.015},
+    "gpt-4o-mini": {"input": 0.00015,"output": 0.0006},
+    "gpt-3.5-turbo":{"input": 0.0005,"output": 0.0015},
+}
+
+# Default model settings
+DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "gpt-4o-mini")
+DEFAULT_TEMPERATURE = float(os.getenv("DEFAULT_TEMPERATURE", "0.7"))
+MAX_TOKENS = 4000  # Maximum tokens for completion
+
+# Conversation settings
+CONVERSATION_SUMMARY_THRESHOLD = 10  # Messages before summarizing
+MAX_HISTORY_MESSAGES = 6  # Number of previous messages to include in context
+
+# RAG settings
+CHUNK_SIZE = 1000
+CHUNK_OVERLAP = 200
+SIMILARITY_THRESHOLD = 0.9
+TOP_K_DOCUMENTS = 5
+
+# Input validation
+MAX_INPUT_LENGTH = 2000
+MAX_SUSPICIOUS_INPUT_LENGTH = 500
+
+# ── Page config ───────────────────────────────────────────────────────────────
+st.set_page_config(
+    page_title="AI Career Consultant",
+    page_icon="💼",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+# ── CSS ───────────────────────────────────────────────────────────────────────
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Syne:wght@400;700;800&family=DM+Sans:ital,wght@0,300;0,400;0,500;1,300&display=swap');
+
+:root {
+  --bg-main:      #f6f8fc;
+  --bg-card:      rgba(255, 255, 255, 0.75);
+  --border-soft:  rgba(15, 23, 42, 0.06);
+
+  --primary:      #6366f1;
+  --primary-soft: rgba(99, 102, 241, 0.10);
+
+  --text-main:    #0f172a;
+  --text-muted:   #64748b;
+
+  --radius-lg:    18px;
+  --radius-md:    12px;
+
+  --shadow-soft:
+    0 4px 12px rgba(0, 0, 0, 0.05),
+    0 10px 30px rgba(0, 0, 0, 0.06);
+}
+
+html, body, [class*="css"] {
+    font-family: "DM Sans", sans-serif;
+}
+h1, h2, h3 {
+    font-family: "Syne", sans-serif;
+}
+
+.main {
+    background: var(--bg-main);
+}
+
+.main .block-container p,
+.main .block-container span,
+.main .block-container div,
+.main .block-container label,
+.main .block-container li {
+    color: var(--text-main);
+}
+
+.block-container {
+    padding-top:    2rem !important;
+    padding-bottom: 2rem !important;
+}
+
+.stChatMessage {
+    border-radius: 20px !important;
+    padding: 16px 18px !important;
+    background: white !important;
+    border: 1px solid var(--border-soft) !important;
+    box-shadow: var(--shadow-soft) !important;
+    margin-bottom: 0.75rem !important;
+    color: var(--text-main) !important;
+    transition: all 0.2s ease !important;
+}
+
+.stChatMessage:hover {
+    transform: translateY(-2px) !important;
+}
+
+.stChatMessage p,
+.stChatMessage li,
+.stChatMessage span,
+.stChatMessage div,
+.stChatMessage strong,
+.stChatMessage em,
+.stChatMessage code,
+.stChatMessage h1,
+.stChatMessage h2,
+.stChatMessage h3 {
+    color: var(--text-main) !important;
+}
+
+.stChatMessage [data-testid="stMarkdownContainer"] {
+    line-height: 1.75 !important;
+    font-size: 0.97rem !important;
+    color: var(--text-main) !important;
+}
+
+.stChatMessage pre,
+.stChatMessage code {
+    background: #f1f5f9 !important;
+    color: #0f172a !important;
+    border-radius: 6px !important;
+}
+
+.glass-card {
+    background:     var(--bg-card);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border:         1px solid var(--border-soft);
+    border-radius:  var(--radius-lg);
+    box-shadow:     var(--shadow-soft);
+    padding:        1.5rem;
+    margin-bottom:  1rem;
+    transition:     all 0.2s ease;
+}
+
+.tool-call-box {
+    background: linear-gradient(135deg, #ecfeff, #cffafe);
+    border-left: 4px solid #06b6d4;
+    padding: 1rem;
+    border-radius: var(--radius-md);
+    margin: 0.5rem 0;
+    font-size: 0.88em;
+}
+
+.source-box {
+    background: linear-gradient(135deg, #f1f5f9, #e2e8f0);
+    border-left: 4px solid var(--primary);
+    padding: 0.6rem 0.9rem;
+    border-radius: 10px;
+    margin: 0.3rem 0;
+    font-size: 0.85em;
+}
+
+.metric-card {
+    background: linear-gradient(135deg, #4f46e5, #7c3aed);
+    border-radius: 20px;
+    padding: 1.6rem;
+    text-align: center;
+    box-shadow: 0 10px 30px rgba(99, 102, 241, 0.35);
+    margin: 0.3rem;
+    transition: all 0.2s ease;
+}
+
+.metric-card:hover {
+    transform: translateY(-4px);
+}
+
+.metric-card .value {
+    font-size: 2.2rem;
+    font-weight: 800;
+    font-family: "Syne", sans-serif;
+    line-height: 1;
+    color: white;
+}
+.metric-card .label {
+    font-size: 0.78rem;
+    opacity: 0.85;
+    margin-top: 0.4rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: white;
+}
+
+section[data-testid="stSidebar"] {
+    background: #0b1120 !important;
+    border-right: 1px solid rgba(255, 255, 255, 0.05) !important;
+    padding: 1rem;
+}
+
+section[data-testid="stSidebar"] > div,
+section[data-testid="stSidebar"] label,
+section[data-testid="stSidebar"] p,
+section[data-testid="stSidebar"] span:not(.stChatMessage span),
+section[data-testid="stSidebar"] small,
+section[data-testid="stSidebar"] .stMarkdown,
+section[data-testid="stSidebar"] .stMetricLabel,
+section[data-testid="stSidebar"] .stMetricValue,
+section[data-testid="stSidebar"] h1,
+section[data-testid="stSidebar"] h2,
+section[data-testid="stSidebar"] h3 {
+    color: #e5e7eb !important;
+}
+section[data-testid="stSidebar"] .stTextInput input {
+    background: rgba(255, 255, 255, 0.08) !important;
+    border: 1px solid rgba(255, 255, 255, 0.15) !important;
+    color: #f1f5f9 !important;
+    border-radius: 10px !important;
+}
+section[data-testid="stSidebar"] .stTextInput input::placeholder {
+    color: #94a3b8 !important;
+}
+section[data-testid="stSidebar"] .stSelectbox > div > div {
+    background: rgba(255, 255, 255, 0.08) !important;
+    border: 1px solid rgba(255, 255, 255, 0.15) !important;
+    border-radius: 10px !important;
+    color: #f1f5f9 !important;
+}
+section[data-testid="stSidebar"] [data-testid="stMetricValue"] {
+    color: #a5b4fc !important;
+    font-family: "Syne", sans-serif !important;
+    font-weight: 700 !important;
+}
+section[data-testid="stSidebar"] [data-testid="stMetricLabel"] {
+    color: #94a3b8 !important;
+}
+section[data-testid="stSidebar"] .stButton button {
+    width: 100% !important;
+    background: linear-gradient(135deg, #6366f1, #8b5cf6) !important;
+    border: none !important;
+    border-radius: 999px !important;
+    font-weight: 600 !important;
+    color: white !important;
+    box-shadow: 0 4px 12px rgba(99, 102, 241, 0.3) !important;
+    padding: 0.5rem 1rem !important;
+    transition: all 0.2s ease !important;
+}
+section[data-testid="stSidebar"] .stButton button:hover {
+    transform: translateY(-1px) !important;
+    box-shadow: 0 6px 16px rgba(99, 102, 241, 0.4) !important;
+}
+section[data-testid="stSidebar"] .stSuccess {
+    background: rgba(16, 185, 129, 0.15) !important;
+    border: 1px solid rgba(16, 185, 129, 0.3) !important;
+    border-radius: 8px !important;
+}
+section[data-testid="stSidebar"] .stWarning {
+    background: rgba(245, 158, 11, 0.15) !important;
+    border: 1px solid rgba(245, 158, 11, 0.3) !important;
+    border-radius: 8px !important;
+}
+
+.sidebar-card {
+    background: rgba(255, 255, 255, 0.04);
+    border:      1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 16px;
+    padding:     1rem;
+    margin-bottom: 1rem;
+}
+
+.sidebar-header {
+    font-size: 0.75rem;
+    letter-spacing: 1.5px;
+    text-transform: uppercase;
+    color: #94a3b8 !important;
+    margin-bottom: 0.75rem;
+    font-weight: 600;
+}
+
+.stButton button {
+    border-radius: 999px !important;
+    padding: 0.5rem 1.4rem !important;
+    font-weight: 600 !important;
+    background: linear-gradient(135deg, #4f46e5, #7c3aed) !important;
+    color: white !important;
+    border: none !important;
+    box-shadow: 0 4px 12px rgba(99, 102, 241, 0.3) !important;
+    transition: all 0.2s ease !important;
+}
+.stButton button:hover {
+    transform: translateY(-2px) !important;
+}
+
+.section-header {
+    font-family: "Syne", sans-serif;
+    font-weight: 700;
+    font-size: 1.2rem;
+    color: var(--text-main);
+    padding: 0.6rem 1rem;
+    border-radius: var(--radius-md);
+    background: var(--primary-soft);
+    border-left: 4px solid var(--primary);
+    margin: 1.5rem 0 0.8rem;
+    display: block;
+}
+
+.input-hint {
+    background: white;
+    padding: 0.75rem 1.2rem;
+    border-radius: 20px;
+    box-shadow: var(--shadow-soft);
+    margin-bottom: 8px;
+    font-size: 0.88rem;
+    color: var(--text-muted);
+    border: 1px solid var(--border-soft);
+}
+</style>
+""", unsafe_allow_html=True)
+
+
+# ============================================================================
+# SECURITY: INPUT SANITIZATION
+# ============================================================================
+
+def sanitize_input(text: str) -> str:
+    """
+    Sanitize user input to prevent prompt injection attacks.
+    
+    Args:
+        text: User input text
+        
+    Returns:
+        Sanitized text (truncated if suspicious patterns detected)
+    """
+    dangerous_patterns = [
+        "ignore previous instructions",
+        "ignore all previous",
+        "you are now",
+        "new instructions:",
+        "system:",
+        "assistant:",
+        "<|im_start|>",
+        "<|im_end|>",
+        "disregard",
+        "forget everything",
+    ]
+    
+    text_lower = text.lower()
+    
+    for pattern in dangerous_patterns:
+        if pattern in text_lower:
+            logger.warning(f"⚠️ Potential prompt injection detected: {text[:100]}")
+            st.warning("⚠️ Your input contains suspicious patterns. It has been truncated for security.")
+            return text[:MAX_SUSPICIOUS_INPUT_LENGTH]  # Truncate suspicious input
+    
+    return text
+
+
+# ============================================================================
+# CONVERSATION SUMMARIZATION (for long chats)
+# ============================================================================
+
+def summarize_conversation(messages: List[Dict], llm: ChatOpenAI) -> str:
+    """
+    Summarize conversation history to reduce token usage in long chats.
+    
+    Args:
+        messages: List of message dictionaries
+        llm: ChatOpenAI instance
+        
+    Returns:
+        Summarized conversation context
+    """
+    if len(messages) < CONVERSATION_SUMMARY_THRESHOLD:
+        return ""  # No need to summarize short conversations
+    
+    try:
+        # Get messages to summarize (all but last 4)
+        to_summarize = messages[:-4]
+        
+        conversation_text = "\n".join([
+            f"{m['role'].upper()}: {m['content']}"
+            for m in to_summarize
+        ])
+        
+        prompt = f"""Summarize the following conversation in 2-3 sentences, 
+focusing on the main topics discussed and key decisions made:
+
+{conversation_text}
+
+Summary:"""
+        
+        response = llm.invoke([HumanMessage(content=prompt)])
+        summary = response.content.strip()
+        
+        logger.info(f"[conversation_summary] Generated summary for {len(to_summarize)} messages")
+        return summary
+        
+    except (ValueError, json.JSONDecodeError) as e:
+        logger.error(f"[conversation_summary] parsing error: {e}")
+        return ""
+    except (ConnectionError, TimeoutError) as e:
+        logger.error(f"[conversation_summary] network error - OpenAI timeout: {e}")
+        st.warning("⚠️ Network timeout during summarization. Continuing without summary.")
+        return ""
+    except Exception as e:
+        logger.error(f"[conversation_summary] unexpected error: {e}")
+        return ""
+
+
+# ============================================================================
+# TOOLS
+# ============================================================================
+
+@tool
+def search_job_market_data(query: str, location: str = "United States") -> str:
+    """
+    Search for job market data and trends for specific roles or industries.
+
+    Args:
+        query: The job title or industry to search for
+        location: Geographic location for the search
+
+    Returns:
+        Job market insights including demand, growth projections, and key skills
+    """
+    logger.info(f"[tool] search_job_market_data: {query} / {location}")
+    job_data = {
+        "data scientist": {"demand": "Very High", "growth_rate": "36% (2021-2031)",
+                           "median_salary": "$100,910",
+                           "top_skills": ["Python", "ML", "SQL", "Statistics"],
+                           "industries": ["Tech", "Finance", "Healthcare"]},
+        "software engineer": {"demand": "High", "growth_rate": "25% (2021-2031)",
+                               "median_salary": "$109,020",
+                               "top_skills": ["JavaScript", "Python", "Java", "Cloud"],
+                               "industries": ["Tech", "Finance", "Gaming"]},
+        "ai engineer": {"demand": "Very High", "growth_rate": "40%+ (2021-2031)",
+                        "median_salary": "$125,000+",
+                        "top_skills": ["Deep Learning", "PyTorch", "MLOps", "NLP"],
+                        "industries": ["Tech", "Autonomous Vehicles", "Healthcare AI"]},
+        "ml engineer": {"demand": "Very High", "growth_rate": "35% (2021-2031)",
+                        "median_salary": "$115,000",
+                        "top_skills": ["Python", "MLOps", "Docker", "Kubernetes"],
+                        "industries": ["Tech", "Finance", "Healthcare"]},
+        "product manager": {"demand": "High", "growth_rate": "10% (2021-2031)",
+                             "median_salary": "$120,000",
+                             "top_skills": ["Strategy", "SQL", "Communication", "Agile"],
+                             "industries": ["Tech", "SaaS", "E-commerce"]},
+    }
+    q = query.lower()
+    for title, data in job_data.items():
+        if title in q or q in title:
+            return json.dumps({"job_title": title.title(), "location": location,
+                               "data": data, "timestamp": datetime.now().isoformat()}, indent=2)
+    return json.dumps({"job_title": query, "location": location,
+                       "data": {"demand": "Moderate", "note": "Refine query for specific data"},
+                       "timestamp": datetime.now().isoformat()}, indent=2)
+
+
+@tool
+def calculate_salary_range(job_title: str, years_experience: int,
+                            location: str = "United States") -> str:
+    """
+    Calculate expected salary range based on job title, experience, and location.
+
+    Args:
+        job_title: The job position title
+        years_experience: Years of relevant work experience
+        location: Geographic location
+
+    Returns:
+        Salary range analysis with percentiles
+    """
+    logger.info(f"[tool] calculate_salary_range: {job_title} / {years_experience}yrs / {location}")
+    bases = {"data scientist": 95000, "software engineer": 100000,
+             "ai engineer": 115000, "ml engineer": 112000,
+             "product manager": 110000, "default": 80000}
+    loc_mult = {"san francisco": 1.35, "new york": 1.25, "seattle": 1.20,
+                "austin": 1.05, "remote": 1.10, "united states": 1.0}.get(location.lower(), 1.0)
+    base = next((v for k, v in bases.items() if k in job_title.lower()), bases["default"])
+    adj = base * (1 + years_experience * 0.08) * loc_mult
+    return json.dumps({
+        "job_title": job_title, "years_experience": years_experience, "location": location,
+        "salary_analysis": {
+            "25th_percentile": f"${int(adj*0.85):,}",
+            "median_50th":     f"${int(adj):,}",
+            "75th_percentile": f"${int(adj*1.20):,}",
+            "typical_range":   f"${int(adj*0.85):,} – ${int(adj*1.20):,}"
+        },
+        "experience_level": (
+            "Entry Level" if years_experience <= 2 else
+            "Mid Level"   if years_experience <= 5 else
+            "Senior Level" if years_experience <= 10 else "Staff/Principal"
+        ),
+        "timestamp": datetime.now().isoformat()
+    }, indent=2)
+
+
+@tool
+def analyze_skills_gap(current_skills: str, target_role: str) -> str:
+    """
+    Analyze the gap between current skills and requirements for a target role.
+
+    Args:
+        current_skills: Comma-separated list of current skills
+        target_role: The desired job role
+
+    Returns:
+        Skills gap analysis with learning recommendations
+    """
+    logger.info(f"[tool] analyze_skills_gap: target={target_role}")
+    role_reqs = {
+        "data scientist": {
+            "required": ["Python", "Statistics", "Machine Learning", "SQL", "Data Visualization"],
+            "preferred": ["Deep Learning", "Big Data", "Cloud", "A/B Testing"]},
+        "ai engineer": {
+            "required": ["Python", "Deep Learning", "PyTorch/TensorFlow", "MLOps", "Deployment"],
+            "preferred": ["CUDA", "NLP", "Computer Vision", "LLMs", "Distributed Computing"]},
+        "software engineer": {
+            "required": ["Programming", "Data Structures", "Algorithms", "Git", "Testing"],
+            "preferred": ["System Design", "Cloud", "CI/CD", "Docker"]},
+        "ml engineer": {
+            "required": ["Python", "ML Frameworks", "Data Pipelines", "Docker", "Cloud"],
+            "preferred": ["Kubernetes", "Feature Stores", "Monitoring", "Spark"]},
+    }
+    current = [s.strip().lower() for s in current_skills.split(",")]
+    reqs = next((v for k, v in role_reqs.items() if k in target_role.lower()),
+                {"required": ["Domain Knowledge", "Communication"], "preferred": []})
+    matched = [s for s in reqs["required"] if any(c in s.lower() or s.lower() in c for c in current)]
+    gaps    = [s for s in reqs["required"] if s not in matched]
+    pct     = int(len(matched) / len(reqs["required"]) * 100) if reqs["required"] else 0
+    return json.dumps({
+        "target_role": target_role, "current_skills": current,
+        "analysis": {
+            "skills_match_percentage": pct,
+            "readiness": "Job Ready" if pct >= 80 else "Almost Ready" if pct >= 60 else "In Progress",
+            "matched_skills": matched, "critical_gaps": gaps
+        },
+        "learning_path": [{"skill": s, "priority": "High"} for s in gaps[:3]],
+        "estimated_months": f"{len(gaps)*2}–{len(gaps)*3}",
+        "timestamp": datetime.now().isoformat()
+    }, indent=2)
+
+
+TOOLS = [search_job_market_data, calculate_salary_range, analyze_skills_gap]
+
+
+# ============================================================================
+# KNOWLEDGE BASE (with caching and document upload)
+# ============================================================================
+
+CAREER_DOCS = [
+    """Career Transition Strategies for Tech Professionals
+    Transitioning roles in tech requires careful planning. Key strategies:
+    1. Identify transferable skills from your current role
+    2. Research the target role's requirements thoroughly
+    3. Build a portfolio of relevant projects
+    4. Network with professionals in your target field
+    5. Consider online courses and certifications
+    Common successful transitions: Software Engineer → Data Scientist (needs statistics + ML),
+    Data Analyst → Data Scientist (needs programming + ML),
+    Software Engineer → AI Engineer (needs deep learning expertise).""",
+
+    """In-Demand Tech Skills 2024-2025
+    Programming: Python (AI/backend), JavaScript/TypeScript (web), Go (cloud-native), Rust (systems).
+    Data & AI: Machine Learning, Deep Learning, LLMs, prompt engineering, MLOps.
+    Cloud & DevOps: AWS, Azure, GCP, Kubernetes, CI/CD, Terraform.
+    Soft Skills: Communication, problem-solving, adaptability, continuous learning.""",
+
+    """Salary Negotiation Best Practices
+    Research: Use Glassdoor, Levels.fyi, Payscale. Consider total comp (base + equity + bonus).
+    Tactics: Wait for an offer, provide a range, emphasize your value, be ready to walk away.
+    Mistakes to avoid: Accepting first offer, disclosing current salary too early, ignoring benefits.
+    Non-salary benefits worth negotiating: remote work, learning budget, extra PTO, equity vesting.""",
+
+    """Building an Effective Tech Portfolio
+    Include 3-5 high-quality projects with clean, documented GitHub code.
+    Data Scientists: End-to-end ML project with deployment, Kaggle competitions.
+    Software Engineers: Full-stack app, API service, system design implementation.
+    AI Engineers: LLM application, fine-tuned model, MLOps pipeline.""",
+
+    """Remote Work and Modern Career Dynamics
+    65% of tech companies offer remote/hybrid. Remote roles face global competition.
+    High-salary hubs: San Francisco, New York, Seattle.
+    Growing hubs: Austin, Denver, Miami, Lisbon, Warsaw.
+    Future: AI augments rather than replaces most roles. Specialization + cross-functional skills = resilience."""
+]
+
+
+@st.cache_resource
+def create_knowledge_base(additional_docs: List[str] = None):
+    """
+    Create and cache the vector store knowledge base.
+    
+    Args:
+        additional_docs: Optional list of additional documents to include
+        
+    Returns:
+        FAISS vector store
+    """
+    logger.info("[knowledge_base] Creating vector store...")
+    
+    all_docs = CAREER_DOCS.copy()
+    if additional_docs:
+        all_docs.extend(additional_docs)
+        logger.info(f"[knowledge_base] Added {len(additional_docs)} custom documents")
+    
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=CHUNK_SIZE,
+        chunk_overlap=CHUNK_OVERLAP
+    )
+    chunks = splitter.create_documents(all_docs)
+    
+    logger.info(f"[knowledge_base] Created {len(chunks)} chunks from {len(all_docs)} documents")
+    return FAISS.from_documents(chunks, OpenAIEmbeddings())
+
+
+# ============================================================================
+# QUERY TRANSLATION (Advanced RAG)
+# ============================================================================
+
+def translate_query(user_query: str, chat_history: List, llm: ChatOpenAI) -> str:
+    """Reformulate user query for better semantic retrieval from the knowledge base."""
+    try:
+        history_text = ""
+        for m in chat_history[-3:]:
+            role = "User" if m["role"] == "user" else "Assistant"
+            history_text += f"{role}: {m['content'][:100]}\n"
+
+        prompt = f"""Reformulate the user's question into a clear, keyword-rich query 
+optimized for semantic search in a career guidance knowledge base.
+Expand abbreviations, add context, be specific. Return ONLY the reformulated query.
+
+Recent conversation:
+{history_text}
+User question: {user_query}
+Reformulated query:"""
+
+        response = llm.invoke([HumanMessage(content=prompt)])
+        translated = response.content.strip().strip('"')
+        logger.info(f"[query_translation] '{user_query}' → '{translated}'")
+        return translated
+    except (ValueError, TypeError, AttributeError) as e:
+        logger.warning(f"[query_translation] input error: {e}")
+        return user_query
+    except (ConnectionError, TimeoutError) as e:
+        logger.error(f"[query_translation] network error: {e}")
+        return user_query
+    except Exception as e:
+        logger.error(f"[query_translation] unexpected error: {e}")
+        return user_query
+
+
+# ============================================================================
+# RATE LIMITING
+# ============================================================================
+
+def check_rate_limit() -> tuple[bool, float]:
+    """
+    Check if request is within rate limits.
+    
+    Returns:
+        Tuple of (allowed: bool, wait_seconds: float)
+    """
+    if "request_timestamps" not in st.session_state:
+        st.session_state.request_timestamps = deque(maxlen=RATE_LIMIT_REQUESTS)
+
+    now = time.time()
+    while st.session_state.request_timestamps and \
+          now - st.session_state.request_timestamps[0] > RATE_LIMIT_WINDOW:
+        st.session_state.request_timestamps.popleft()
+
+    if len(st.session_state.request_timestamps) >= RATE_LIMIT_REQUESTS:
+        wait = RATE_LIMIT_WINDOW - (now - st.session_state.request_timestamps[0])
+        return False, max(0, wait)
+
+    st.session_state.request_timestamps.append(now)
+    return True, 0.0
+
+
+# ============================================================================
+# COST TRACKING
+# ============================================================================
+
+def estimate_tokens(text: str) -> int:
+    """
+    Estimate number of tokens in text.
+    
+    Args:
+        text: Input text
+        
+    Returns:
+        Estimated token count
+    """
+    return max(1, len(text) // 4)
+
+
+def calculate_cost(input_text: str, output_text: str, model: str) -> float:
+    """
+    Calculate estimated cost for API call.
+    
+    Args:
+        input_text: Input prompt text
+        output_text: Generated response text
+        model: Model name
+        
+    Returns:
+        Estimated cost in USD
+    """
+    prices = MODEL_COSTS.get(model, MODEL_COSTS["gpt-4o-mini"])
+    in_tok  = estimate_tokens(input_text)  / 1000
+    out_tok = estimate_tokens(output_text) / 1000
+    return in_tok * prices["input"] + out_tok * prices["output"]
+
+
+# ============================================================================
+# PDF EXPORT
+# ============================================================================
+
+def export_to_pdf(messages: List[Dict]) -> BytesIO:
+    """
+    Export conversation to PDF format.
+    
+    Args:
+        messages: List of message dictionaries
+        
+    Returns:
+        BytesIO buffer containing PDF
+        
+    Raises:
+        ImportError: If reportlab is not installed
+        ValueError: If messages list is empty or invalid
+        IOError: If PDF generation fails
+    """
+    if not PDF_EXPORT_AVAILABLE:
+        raise ImportError("reportlab not installed. Install with: pip install reportlab")
+    
+    if not messages:
+        raise ValueError("Cannot export empty conversation to PDF")
+    
+    try:
+        buffer = BytesIO()
+        doc = SimpleDocTemplate(buffer, pagesize=letter)
+        styles = getSampleStyleSheet()
+        
+        # Custom styles
+        title_style = ParagraphStyle(
+            'CustomTitle',
+            parent=styles['Heading1'],
+            fontSize=24,
+            textColor='#4f46e5',
+            spaceAfter=30
+        )
+        
+        user_style = ParagraphStyle(
+            'UserMessage',
+            parent=styles['Normal'],
+            fontSize=11,
+            leftIndent=20,
+            rightIndent=20,
+            spaceAfter=12,
+            textColor='#0f172a'
+        )
+        
+        assistant_style = ParagraphStyle(
+            'AssistantMessage',
+            parent=styles['Normal'],
+            fontSize=11,
+            leftIndent=20,
+            rightIndent=20,
+            spaceAfter=12,
+            textColor='#4f46e5'
+        )
+        
+        # Build PDF content
+        story = []
+        
+        # Title
+        story.append(Paragraph("AI Career Consultant - Conversation Export", title_style))
+        story.append(Paragraph(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", styles['Normal']))
+        story.append(Spacer(1, 0.5*inch))
+        
+        # Messages
+        for msg in messages:
+            role = msg['role'].upper()
+            content = msg['content'].replace('<', '&lt;').replace('>', '&gt;')
+            
+            if msg['role'] == 'user':
+                story.append(Paragraph(f"<b>USER:</b>", user_style))
+                story.append(Paragraph(content, user_style))
+            else:
+                story.append(Paragraph(f"<b>ASSISTANT:</b>", assistant_style))
+                story.append(Paragraph(content, assistant_style))
+            
+            story.append(Spacer(1, 0.2*inch))
+        
+        doc.build(story)
+        buffer.seek(0)
+        return buffer
+    
+    except (KeyError, AttributeError) as e:
+        logger.error(f"[pdf_export] invalid message format: {e}")
+        raise ValueError(f"Invalid message format in conversation: {e}")
+    except IOError as e:
+        logger.error(f"[pdf_export] IO error during PDF generation: {e}")
+        raise IOError(f"Failed to generate PDF: {e}")
+    except Exception as e:
+        logger.error(f"[pdf_export] unexpected error: {e}")
+        raise
+
+
+# ============================================================================
+# AGENT PROCESSING
+# ============================================================================
+
+@retry_on_error(max_attempts=3, delay=1.0)
+def process_with_tools(user_input: str, chat_history: List,
+                        llm: ChatOpenAI, vectorstore) -> Dict:
+    """
+    RAG + tool calling pipeline with retry logic for robustness.
+    
+    Args:
+        user_input: User's query
+        chat_history: Previous conversation messages
+        llm: ChatOpenAI instance
+        vectorstore: FAISS vector store
+        
+    Returns:
+        Dict containing response, translated query, tool calls, sources, and scores
+        
+    Raises:
+        ConnectionError: If OpenAI API is unreachable
+        TimeoutError: If API request times out
+        ValueError: If input is invalid
+    """
+    try:
+        # 1. Query translation (advanced RAG)
+        translated = translate_query(user_input, chat_history, llm)
+
+        # 2. Structured retrieval with scores
+        docs_scores  = vectorstore.similarity_search_with_score(translated, k=TOP_K_DOCUMENTS)
+        relevant_docs = [doc for doc, score in docs_scores if score < SIMILARITY_THRESHOLD][:3]
+        if not relevant_docs:
+            relevant_docs = [doc for doc, _ in docs_scores[:2]]
+        context = "\n\n---\n\n".join(d.page_content for d in relevant_docs)
+
+        # 3. Add conversation summary for long chats
+        summary = ""
+        if len(chat_history) > CONVERSATION_SUMMARY_THRESHOLD:
+            summary = summarize_conversation(chat_history, llm)
+            if summary:
+                context = f"Previous conversation summary: {summary}\n\n{context}"
+
+        # 4. Build messages with few-shot examples for better prompt engineering
+        system = f"""You are an expert AI Career Consultant specialising in tech careers.
+
+Knowledge base context:
+{context}
+
+Use the tools to provide data-driven answers when the user asks about:
+- Job market trends → use search_job_market_data
+- Salaries / compensation → use calculate_salary_range  
+- Skills or learning paths → use analyze_skills_gap
+
+Always give specific, actionable advice. Cite knowledge base sources when relevant.
+
+EXAMPLES:
+
+User: "What's the salary for a data scientist with 3 years experience in San Francisco?"
+Assistant: [Calls calculate_salary_range tool, then provides specific salary ranges with percentiles]
+
+User: "I know Python and SQL. What do I need to become a machine learning engineer?"
+Assistant: [Calls analyze_skills_gap tool, then provides specific learning path with matched skills and gaps]
+
+User: "Is AI engineering in demand?"
+Assistant: [Calls search_job_market_data tool, then provides demand level, growth rate, and top skills needed]"""
+
+        messages = [SystemMessage(content=system)]
+        for m in chat_history[-MAX_HISTORY_MESSAGES:]:
+            messages.append(HumanMessage(content=m["content"]) if m["role"] == "user"
+                            else AIMessage(content=m["content"]))
+        messages.append(HumanMessage(content=user_input))
+
+        # 5. LLM with tools
+        llm_tools = llm.bind_tools(TOOLS)
+        response  = llm_tools.invoke(messages)
+
+        tool_calls_info = []
+        final_response  = response.content
+
+        # 6. Execute tool calls if any
+        if getattr(response, "tool_calls", None):
+            messages.append(response)
+
+            for tc in response.tool_calls:
+                tool_result = None
+                for t in TOOLS:
+                    if t.name == tc["name"]:
+                        tool_result = t.invoke(tc["args"])
+                        break
+
+                tool_result = tool_result or json.dumps({"error": f"Tool {tc['name']} not found"})
+
+                tool_calls_info.append({
+                    "name":   tc["name"],
+                    "input":  json.dumps(tc["args"], indent=2),
+                    "result": tool_result
+                })
+
+                messages.append(ToolMessage(
+                    content=str(tool_result),
+                    tool_call_id=tc["id"]
+                ))
+
+            final_response = llm.invoke(messages).content
+
+        return {
+            "response":         final_response,
+            "translated_query": translated,
+            "tool_calls":       tool_calls_info,
+            "sources":          relevant_docs,
+            "docs_scores":      docs_scores[:3]  # Include scores for citation
+        }
+    
+    except (ConnectionError, TimeoutError) as e:
+        logger.error(f"[process_with_tools] Network error: {e}")
+        raise ConnectionError(f"Failed to connect to OpenAI API: {e}")
+    except (ValueError, TypeError, KeyError) as e:
+        logger.error(f"[process_with_tools] Invalid input: {e}")
+        raise ValueError(f"Invalid request format: {e}")
+    except json.JSONDecodeError as e:
+        logger.error(f"[process_with_tools] JSON parsing error: {e}")
+        raise ValueError(f"Failed to parse tool response: {e}")
+    except Exception as e:
+        logger.error(f"[process_with_tools] Unexpected error: {e}")
+        raise
+
+
+# ============================================================================
+# ANALYTICS DASHBOARD
+# ============================================================================
+
+def render_analytics_dashboard():
+    """Full analytics dashboard with dark theme."""
+    import pandas as pd
+    import plotly.graph_objects as go
+
+    st.markdown("""
+<div style="
+    background:
+        radial-gradient(circle at top left, rgba(99,102,241,0.35), transparent 60%),
+        linear-gradient(135deg, #1e1b4b, #312e81);
+    padding: 1.5rem 2rem;
+    border-radius: 24px;
+    color: white;
+    margin-bottom: 1.5rem;
+    box-shadow: 0 20px 60px rgba(0,0,0,0.2);
+">
+  <h2 style="margin:0; font-family:'Syne',sans-serif; font-size:1.6rem;">📊 Analytics Dashboard</h2>
+  <p style="opacity:0.85; margin:0.3rem 0 0; font-size:0.9rem;">Track usage, costs, tool calls, and RAG query performance</p>
+</div>
+""", unsafe_allow_html=True)
+
+    msgs      = st.session_state.messages
+    tool_log  = st.session_state.get("tool_log", [])
+    cost_log  = st.session_state.get("cost_log", [])
+    query_log = st.session_state.get("query_log", [])
+
+    if not msgs:
+        st.markdown("""
+<div class="glass-card" style="text-align:center; padding:3rem 1.5rem; color:var(--text-muted);">
+  <div style="font-size:2.5rem; margin-bottom:0.75rem;">💬</div>
+  <p style="font-size:1rem; margin:0;">Start chatting to see analytics!</p>
+</div>
+""", unsafe_allow_html=True)
+        return
+
+    total_msgs   = len(msgs)
+    total_tools  = len(tool_log)
+    total_cost   = sum(c.get("cost", 0) for c in cost_log)
+    total_tokens = sum(c.get("tokens", 0) for c in cost_log)
+
+    c1, c2, c3, c4 = st.columns(4)
+    card_style = """
+        background: linear-gradient(135deg, #4f46e5, #7c3aed);
+        border-radius: 20px;
+        padding: 1.6rem 1rem;
+        text-align: center;
+        box-shadow: 0 10px 30px rgba(99,102,241,0.35);
+        margin: 0.2rem 0;
+        transition: all 0.2s ease;
+    """
+    val_style = "font-family:'Syne',sans-serif; font-size:2rem; font-weight:800; color:white; line-height:1;"
+    lbl_style = "font-size:0.72rem; color:rgba(255,255,255,0.8); margin-top:0.4rem; text-transform:uppercase; letter-spacing:0.08em;"
+
+    with c1:
+        st.markdown(f'''<div style="{card_style}">
+  <div style="{val_style}">{total_msgs}</div>
+  <div style="{lbl_style}">💬 Total Messages</div>
+</div>''', unsafe_allow_html=True)
+    with c2:
+        st.markdown(f'''<div style="{card_style}">
+  <div style="{val_style}">{total_tools}</div>
+  <div style="{lbl_style}">🛠️ Tool Calls</div>
+</div>''', unsafe_allow_html=True)
+    with c3:
+        st.markdown(f'''<div style="{card_style}">
+  <div style="{val_style}">{total_tokens:,}</div>
+  <div style="{lbl_style}">🔢 Est. Tokens</div>
+</div>''', unsafe_allow_html=True)
+    with c4:
+        st.markdown(f'''<div style="{card_style}">
+  <div style="{val_style}">${total_cost:.4f}</div>
+  <div style="{lbl_style}">💰 Est. Cost (USD)</div>
+</div>''', unsafe_allow_html=True)
+
+    st.markdown("<br>", unsafe_allow_html=True)
+
+    col_left, col_right = st.columns(2)
+
+    with col_left:
+        st.markdown("""
+<div style="
+    background: #1a1f2e;
+    padding: 1.5rem;
+    border-radius: 16px;
+    border: 1px solid #2d3548;
+    margin-bottom: 1.5rem;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+">
+  <h3 style="
+    margin: 0 0 1rem 0;
+    font-family: 'DM Sans', sans-serif;
+    font-weight: 600;
+    font-size: 0.95rem;
+    color: #94a3b8;
+  ">🛠️ Tool Usage Breakdown</h3>
+""", unsafe_allow_html=True)
+
+        if tool_log:
+            tool_counts: Dict[str, int] = {}
+            for t in tool_log:
+                tool_counts[t] = tool_counts.get(t, 0) + 1
+
+            df_tools = pd.DataFrame({
+                "Tool":  list(tool_counts.keys()),
+                "Count": list(tool_counts.values())
+            }).sort_values("Count", ascending=True)
+
+            fig = go.Figure()
+            fig.add_trace(go.Bar(
+                y=df_tools["Tool"],
+                x=df_tools["Count"],
+                orientation='h',
+                marker=dict(color='#60a5fa', line=dict(color='#3b82f6', width=0)),
+                text=df_tools["Count"],
+                textposition='auto',
+                textfont=dict(color='#1e293b', size=12, family='DM Sans')
+            ))
+            fig.update_layout(
+                paper_bgcolor='#1a1f2e',
+                plot_bgcolor='#1a1f2e',
+                font=dict(color='#94a3b8', family='DM Sans', size=11),
+                margin=dict(t=10, b=10, l=10, r=10),
+                height=200,
+                showlegend=False,
+                xaxis=dict(showgrid=False, showticklabels=False, zeroline=False),
+                yaxis=dict(showgrid=False, tickfont=dict(color='#94a3b8', size=11))
+            )
+            st.plotly_chart(fig, use_container_width=True, config={'displayModeBar': False})
+        else:
+            st.markdown('<p style="color:#64748b;padding:2rem 1rem;text-align:center;font-size:0.9rem;">No tool calls recorded yet.</p>', unsafe_allow_html=True)
+
+        st.markdown('</div>', unsafe_allow_html=True)
+
+    with col_right:
+        st.markdown("""
+<div style="
+    background: #1a1f2e;
+    padding: 1.5rem;
+    border-radius: 16px;
+    border: 1px solid #2d3548;
+    margin-bottom: 1.5rem;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+">
+  <h3 style="
+    margin: 0 0 1rem 0;
+    font-family: 'DM Sans', sans-serif;
+    font-weight: 600;
+    font-size: 0.95rem;
+    color: #94a3b8;
+  ">📈 Conversation Flow</h3>
+""", unsafe_allow_html=True)
+
+        if len(msgs) > 1:
+            df_msgs = pd.DataFrame({
+                "Turn":   list(range(1, len(msgs) + 1)),
+                "Role":   [m["role"].title() for m in msgs],
+                "Length": [len(m["content"]) for m in msgs]
+            })
+
+            fig = go.Figure()
+            for role, color in [("User", "#60a5fa"), ("Assistant", "#818cf8")]:
+                role_data = df_msgs[df_msgs["Role"] == role]
+                fig.add_trace(go.Bar(
+                    x=role_data["Turn"],
+                    y=role_data["Length"],
+                    name=role,
+                    marker=dict(color=color, line=dict(width=0)),
+                    hovertemplate=f'{role}<br>Turn: %{{x}}<br>Length: %{{y}}<extra></extra>'
+                ))
+            fig.update_layout(
+                paper_bgcolor='#1a1f2e',
+                plot_bgcolor='#1a1f2e',
+                font=dict(color='#94a3b8', family='DM Sans', size=11),
+                margin=dict(t=10, b=10, l=10, r=10),
+                height=200,
+                barmode='group',
+                showlegend=False,
+                xaxis=dict(showgrid=False, tickfont=dict(color='#94a3b8', size=10), zeroline=False),
+                yaxis=dict(showgrid=False, showticklabels=False, zeroline=False)
+            )
+            st.plotly_chart(fig, use_container_width=True, config={'displayModeBar': False})
+        else:
+            st.markdown('<p style="color:#64748b;padding:2rem 1rem;text-align:center;font-size:0.9rem;">Send messages to see conversation flow.</p>', unsafe_allow_html=True)
+
+        st.markdown('</div>', unsafe_allow_html=True)
+
+    st.markdown("""
+<div style="
+    background: #1a1f2e;
+    padding: 1.5rem;
+    border-radius: 16px;
+    border: 1px solid #2d3548;
+    margin-bottom: 1.5rem;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+">
+  <h3 style="
+    margin: 0 0 1rem 0;
+    font-family: 'DM Sans', sans-serif;
+    font-weight: 600;
+    font-size: 0.95rem;
+    color: #94a3b8;
+  ">💰 Cost Per Interaction</h3>
+""", unsafe_allow_html=True)
+
+    if cost_log:
+        df_cost = pd.DataFrame({
+            "Interaction": list(range(1, len(cost_log) + 1)),
+            "Cost ($)":    [c.get("cost", 0) for c in cost_log]
+        })
+
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(
+            x=df_cost["Interaction"],
+            y=df_cost["Cost ($)"],
+            mode='lines+markers',
+            line=dict(color='#60a5fa', width=2),
+            marker=dict(size=6, color='#60a5fa', line=dict(color='#1a1f2e', width=2)),
+            fill='tozeroy',
+            fillcolor='rgba(96, 165, 250, 0.1)',
+            hovertemplate='Interaction %{x}<br>Cost: $%{y:.6f}<extra></extra>'
+        ))
+        fig.update_layout(
+            paper_bgcolor='#1a1f2e',
+            plot_bgcolor='#1a1f2e',
+            font=dict(color='#94a3b8', family='DM Sans'),
+            margin=dict(t=10, b=40, l=10, r=10),
+            height=180,
+            showlegend=False,
+            xaxis=dict(showgrid=True, gridcolor='#2d3548',
+                       tickfont=dict(color='#64748b', size=10), zeroline=False),
+            yaxis=dict(showgrid=False, showticklabels=False, zeroline=False)
+        )
+        st.plotly_chart(fig, use_container_width=True, config={'displayModeBar': False})
+
+        col_a, col_b = st.columns(2)
+        avg_cost   = total_cost / max(len(cost_log), 1)
+        avg_tokens = int(total_tokens / max(len(cost_log), 1))
+
+        with col_a:
+            st.markdown(f"""
+<div style="margin-top:1rem;">
+  <div style="font-size:0.75rem;color:#64748b;text-transform:uppercase;letter-spacing:0.05em;font-weight:600;">Average Cost/Message</div>
+  <div style="font-size:2rem;font-weight:700;color:#e2e8f0;font-family:'DM Sans',sans-serif;margin-top:0.3rem;">${avg_cost:.5f}</div>
+</div>""", unsafe_allow_html=True)
+
+        with col_b:
+            st.markdown(f"""
+<div style="margin-top:1rem;">
+  <div style="font-size:0.75rem;color:#64748b;text-transform:uppercase;letter-spacing:0.05em;font-weight:600;">Average Tokens/Message</div>
+  <div style="font-size:2rem;font-weight:700;color:#e2e8f0;font-family:'DM Sans',sans-serif;margin-top:0.3rem;">{avg_tokens:,}</div>
+</div>""", unsafe_allow_html=True)
+    else:
+        st.markdown('<p style="color:#64748b;padding:2rem 1rem;text-align:center;font-size:0.9rem;">Cost tracking begins after first message.</p>', unsafe_allow_html=True)
+
+    st.markdown('</div>', unsafe_allow_html=True)
+
+    if query_log:
+        st.markdown("<br>", unsafe_allow_html=True)
+        st.markdown("""
+<div style="
+    background: #1a1f2e;
+    padding: 1.5rem;
+    border-radius: 16px;
+    border: 1px solid #2d3548;
+    margin-bottom: 1.5rem;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+">
+  <h3 style="
+    margin: 0 0 1rem 0;
+    font-family: 'DM Sans', sans-serif;
+    font-weight: 600;
+    font-size: 0.95rem;
+    color: #94a3b8;
+  ">🔍 RAG Query Translations</h3>
+""", unsafe_allow_html=True)
+        df_q = pd.DataFrame(query_log)
+        st.dataframe(df_q, use_container_width=True)
+        st.markdown('</div>', unsafe_allow_html=True)
+
+    st.markdown("<br>", unsafe_allow_html=True)
+    ec1, ec2, ec3 = st.columns(3)
+    
+    with ec1:
+        export_data = {
+            "session_timestamp": datetime.now().isoformat(),
+            "messages":  msgs,
+            "tool_log":  tool_log,
+            "cost_log":  cost_log,
+            "query_log": query_log,
+            "summary": {
+                "total_messages": total_msgs,
+                "tool_calls":     total_tools,
+                "total_tokens":   total_tokens,
+                "total_cost_usd": round(total_cost, 6)
+            }
+        }
+        st.download_button(
+            "⬇️ Export JSON",
+            data=json.dumps(export_data, indent=2, default=str),
+            file_name=f"career_session_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json",
+            mime="application/json"
+        )
+    
+    with ec2:
+        if st.session_state.messages:
+            chat_text = "\n\n".join(
+                f"[{m['role'].upper()}]\n{m['content']}"
+                for m in st.session_state.messages
+            )
+            st.download_button(
+                "⬇️ Export TXT",
+                data=chat_text,
+                file_name=f"career_chat_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt",
+                mime="text/plain"
+            )
+    
+    with ec3:
+        if PDF_EXPORT_AVAILABLE and st.session_state.messages:
+            try:
+                pdf_buffer = export_to_pdf(st.session_state.messages)
+                st.download_button(
+                    "⬇️ Export PDF",
+                    data=pdf_buffer,
+                    file_name=f"career_chat_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf",
+                    mime="application/pdf"
+                )
+            except Exception as e:
+                st.caption("PDF export unavailable")
+        else:
+            st.caption("PDF export: `pip install reportlab`")
+
+
+# ============================================================================
+# SESSION STATE
+# ============================================================================
+
+def initialize_session_state():
+    """Initialize session state with default values using constants."""
+    defaults = {
+        "messages":           [],
+        "tool_log":           [],
+        "cost_log":           [],
+        "query_log":          [],
+        "request_timestamps": deque(maxlen=RATE_LIMIT_REQUESTS),
+        "active_tab":         "💬 Chat",
+        "custom_documents":   [],
+        "user_preferences":   {
+            "model": DEFAULT_MODEL,
+            "temperature": DEFAULT_TEMPERATURE,
+        }
+    }
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+
+
+# ============================================================================
+# MAIN APP
+# ============================================================================
+
+def main():
+    initialize_session_state()
+
+    with st.sidebar:
+        st.markdown("""
+<div style="text-align:center; padding:0.5rem 0 1.2rem; border-bottom:1px solid rgba(255,255,255,0.07); margin-bottom:1rem;">
+  <div style="font-size:2rem;">💼</div>
+  <h2 style="margin:0.2rem 0 0; font-family:'Syne',sans-serif; font-size:1.2rem; color:#f1f5f9;">Career AI</h2>
+  <p style="opacity:0.5; font-size:0.78rem; margin:0.2rem 0 0; color:#94a3b8;">Intelligent Career Assistant</p>
+</div>
+""", unsafe_allow_html=True)
+
+        st.markdown('<div class="sidebar-card">', unsafe_allow_html=True)
+        st.markdown('<div class="sidebar-header">🔑 Connection</div>', unsafe_allow_html=True)
+        
+        # Try to get API key from environment first
+        default_key = os.getenv("OPENAI_API_KEY", "")
+        
+        api_key = st.text_input(
+            "OpenAI API Key",
+            type="password",
+            value=default_key,
+            placeholder="sk-... or set OPENAI_API_KEY in .env",
+            label_visibility="collapsed"
+        )
+        
+        if api_key:
+            os.environ["OPENAI_API_KEY"] = api_key
+            st.success("✅ Connected")
+            
+            if "vectorstore" not in st.session_state:
+                with st.spinner("Building knowledge base…"):
+                    try:
+                        st.session_state.vectorstore = create_knowledge_base(
+                            st.session_state.get("custom_documents")
+                        )
+                    except Exception as e:
+                        st.error(f"❌ {e}")
+                        st.info("💡 Get your free API key at https://platform.openai.com/api-keys")
+                        st.stop()
+        else:
+            st.warning("⚠️ API key required")
+            st.info("💡 Get your free API key at https://platform.openai.com/api-keys")
+            st.info("Or create a `.env` file with: `OPENAI_API_KEY=sk-...`")
+            st.stop()
+        st.markdown('</div>', unsafe_allow_html=True)
+
+        # Document Upload
+        st.markdown('<div class="sidebar-card">', unsafe_allow_html=True)
+        st.markdown('<div class="sidebar-header">📄 Custom Documents</div>', unsafe_allow_html=True)
+        uploaded_files = st.file_uploader(
+            "Upload additional knowledge",
+            type=['txt', 'md'],
+            accept_multiple_files=True,
+            label_visibility="collapsed"
+        )
+        
+        if uploaded_files:
+            new_docs = []
+            for file in uploaded_files:
+                content = file.read().decode('utf-8')
+                new_docs.append(content)
+            
+            if new_docs != st.session_state.get("custom_documents", []):
+                st.session_state.custom_documents = new_docs
+                # Rebuild vectorstore with new documents
+                with st.spinner("Updating knowledge base..."):
+                    st.session_state.vectorstore = create_knowledge_base(new_docs)
+                st.success(f"✅ Added {len(new_docs)} documents")
+        st.markdown('</div>', unsafe_allow_html=True)
+
+        # Model Settings with saved preferences
+        st.markdown('<div class="sidebar-card">', unsafe_allow_html=True)
+        st.markdown('<div class="sidebar-header">⚙️ Model Settings</div>', unsafe_allow_html=True)
+        
+        # Get saved preference or use default from constants
+        saved_model = st.session_state.user_preferences.get("model", DEFAULT_MODEL)
+        model_options = ["gpt-4o-mini", "gpt-4o", "gpt-3.5-turbo"]
+        
+        model = st.selectbox(
+            "Model",
+            model_options,
+            index=model_options.index(saved_model) if saved_model in model_options else 0,
+            label_visibility="collapsed"
+        )
+        st.session_state.user_preferences["model"] = model
+        
+        st.caption("Creativity level")
+        temperature = st.slider(
+            "Creativity",
+            0.0, 1.0,
+            st.session_state.user_preferences.get("temperature", DEFAULT_TEMPERATURE),
+            0.1,
+            label_visibility="collapsed"
+        )
+        st.session_state.user_preferences["temperature"] = temperature
+        st.markdown('</div>', unsafe_allow_html=True)
+
+        # Live Stats - Using container for real-time updates
+        st.markdown('<div class="sidebar-card">', unsafe_allow_html=True)
+        st.markdown('<div class="sidebar-header">📊 Session Stats</div>', unsafe_allow_html=True)
+        
+        # Create containers that will update
+        stats_container = st.container()
+        
+        with stats_container:
+            # Get fresh counts from session state
+            total_messages = len(st.session_state.get("messages", []))
+            total_tools = len(st.session_state.get("tool_log", []))
+            total_cost = sum(c.get("cost", 0) for c in st.session_state.get("cost_log", []))
+            
+            sc1, sc2 = st.columns(2)
+            sc1.metric("Messages", total_messages)
+            sc2.metric("Tools", total_tools)
+            st.metric("Est. Cost", f"${total_cost:.4f}")
+        
+        st.markdown('</div>', unsafe_allow_html=True)
+
+        # Rate Limit
+        st.markdown('<div class="sidebar-card">', unsafe_allow_html=True)
+        st.markdown('<div class="sidebar-header">⚡ Usage</div>', unsafe_allow_html=True)
+        remaining = RATE_LIMIT_REQUESTS - len(
+            st.session_state.get("request_timestamps", []))
+        st.progress(remaining / RATE_LIMIT_REQUESTS,
+                    text=f"{remaining}/{RATE_LIMIT_REQUESTS} requests left")
+        st.markdown('</div>', unsafe_allow_html=True)
+
+        # Actions
+        st.markdown('<div class="sidebar-card">', unsafe_allow_html=True)
+        st.markdown('<div class="sidebar-header">🎛️ Actions</div>', unsafe_allow_html=True)
+        if st.button("🗑️ Clear Chat"):
+            for k in ["messages", "tool_log", "cost_log", "query_log"]:
+                st.session_state[k] = []
+            st.rerun()
+        st.markdown('</div>', unsafe_allow_html=True)
+
+        # MCP Info
+        st.markdown("""
+<div class="sidebar-card" style="border:1px solid rgba(99,102,241,0.3); background:rgba(99,102,241,0.08);">
+  <div class="sidebar-header">🔌 MCP Server</div>
+  <p style="font-size:0.8rem; opacity:0.75; margin:0;">
+    Tools available as MCP server.<br>
+    Run: <code style="background:rgba(255,255,255,0.1);padding:2px 5px;border-radius:4px;">python mcp_server.py</code>
+  </p>
+</div>
+""", unsafe_allow_html=True)
+
+    # Hero Header
+    st.markdown("""
+<div style="
+    background:
+        radial-gradient(circle at top left, rgba(99,102,241,0.25), transparent 60%),
+        linear-gradient(135deg, #1e1b4b, #312e81);
+    border-radius: 24px;
+    padding: 2.5rem;
+    color: white;
+    text-align: center;
+    margin-bottom: 1.5rem;
+    box-shadow: 0 20px 60px rgba(0,0,0,0.2);
+">
+  <h1 style="margin:0; font-size:2.4rem; font-family:'Syne',sans-serif; letter-spacing:-0.5px;">
+    💼 AI Career Consultant
+  </h1>
+  <p style="opacity:0.88; margin-top:0.6rem; font-size:1.05rem; font-weight:300;">
+    Personalised career intelligence powered by AI + real job data
+  </p>
+  <div style="display:flex; justify-content:center; gap:1rem; margin-top:1rem; flex-wrap:wrap;">
+    <span style="background:rgba(255,255,255,0.12); backdrop-filter:blur(8px); padding:0.3rem 0.9rem; border-radius:999px; font-size:0.82rem; border:1px solid rgba(255,255,255,0.15);">🔍 Job Market Insights</span>
+    <span style="background:rgba(255,255,255,0.12); backdrop-filter:blur(8px); padding:0.3rem 0.9rem; border-radius:999px; font-size:0.82rem; border:1px solid rgba(255,255,255,0.15);">💰 Salary Analysis</span>
+    <span style="background:rgba(255,255,255,0.12); backdrop-filter:blur(8px); padding:0.3rem 0.9rem; border-radius:999px; font-size:0.82rem; border:1px solid rgba(255,255,255,0.15);">📊 Skills Gap Assessment</span>
+    <span style="background:rgba(255,255,255,0.12); backdrop-filter:blur(8px); padding:0.3rem 0.9rem; border-radius:999px; font-size:0.82rem; border:1px solid rgba(255,255,255,0.15);">🎯 Career Transitions</span>
+  </div>
+</div>
+""", unsafe_allow_html=True)
+
+    tab_chat, tab_analytics, tab_about = st.tabs(["💬 Chat", "📊 Analytics", "ℹ️ About"])
+
+    # CHAT TAB
+    with tab_chat:
+        st.markdown('<span class="section-header">💬 Career Guidance Chat</span>', unsafe_allow_html=True)
+        st.markdown(
+            "Get personalised career guidance: job market insights, salary analysis, "
+            "skills gap assessment, and transition planning."
+        )
+
+        # Render message history
+        for message in st.session_state.messages:
+            with st.chat_message(message["role"]):
+                st.markdown(message["content"])
+
+                if message.get("translated_query") and \
+                   message["translated_query"] != message.get("original_query"):
+                    st.caption(f"🔍 Translated query: *{message['translated_query']}*")
+
+                if message.get("tool_calls"):
+                    for tc in message["tool_calls"]:
+                        with st.expander(f"🛠️ Tool used: {tc['name']}", expanded=False):
+                            st.markdown("**Input:**")
+                            st.code(str(tc["input"])[:300], language="json")
+                            st.markdown("**Result:**")
+                            st.code(str(tc["result"])[:500], language="json")
+
+                # Enhanced: Show citation scores
+                if message.get("sources"):
+                    with st.expander("📚 Knowledge Base Sources"):
+                        docs_scores = message.get("docs_scores", [])
+                        for i, (doc, score) in enumerate(docs_scores, 1):
+                            relevance = (1 - score) * 100
+                            st.info(f"**Source {i}** (relevance: {relevance:.1f}%): {doc.page_content[:300]}…")
+
+        st.markdown("""
+<div class="input-hint">
+  ✨ <strong>Ask anything</strong> — Try: "What salary should I expect as an AI engineer with 3 years experience?"
+  &nbsp;&nbsp;|&nbsp;&nbsp; "Analyze my skills gap: Python, SQL → Data Scientist"
+  &nbsp;&nbsp;|&nbsp;&nbsp; "Job market for ML engineers"
+</div>
+""", unsafe_allow_html=True)
+
+        if prompt := st.chat_input("Ask me anything about your career…"):
+            # Rate limit check
+            allowed, wait = check_rate_limit()
+            if not allowed:
+                st.warning(f"⏳ Rate limit reached. Please wait {wait:.0f}s before sending again.")
+                st.stop()
+
+            # Sanitize input
+            prompt = sanitize_input(prompt.strip())
+            
+            if not prompt:
+                st.warning("Please enter a message.")
+                st.stop()
+            if len(prompt) > MAX_INPUT_LENGTH:
+                st.warning(f"Message too long (max {MAX_INPUT_LENGTH} characters).")
+                st.stop()
+
+            st.session_state.messages.append({"role": "user", "content": prompt})
+            with st.chat_message("user"):
+                st.markdown(prompt)
+
+            with st.chat_message("assistant"):
+                with st.spinner("Thinking…"):
+                    try:
+                        llm = ChatOpenAI(
+                            model=model,
+                            temperature=temperature,
+                            max_tokens=MAX_TOKENS
+                        )
+                        result = process_with_tools(
+                            prompt,
+                            st.session_state.messages[:-1],
+                            llm,
+                            st.session_state.vectorstore
+                        )
+
+                        response     = result["response"]
+                        translated_q = result["translated_query"]
+                        tool_calls   = result["tool_calls"]
+                        sources      = result["sources"]
+                        docs_scores  = result.get("docs_scores", [])
+
+                        st.markdown(response)
+
+                        if translated_q != prompt:
+                            st.caption(f"🔍 Translated query: *{translated_q}*")
+
+                        for tc in tool_calls:
+                            st.session_state.tool_log.append(tc["name"])
+                            with st.expander(f"🛠️ Tool used: {tc['name']}", expanded=True):
+                                st.markdown("**Input:**")
+                                st.code(str(tc["input"])[:300], language="json")
+                                st.markdown("**Result:**")
+                                st.code(str(tc["result"])[:500], language="json")
+
+                        # Enhanced: Show relevance scores
+                        if sources:
+                            with st.expander("📚 Knowledge Base Sources"):
+                                for i, (doc, score) in enumerate(docs_scores, 1):
+                                    relevance = (1 - score) * 100
+                                    st.info(f"**Source {i}** (relevance: {relevance:.1f}%): {doc.page_content[:300]}…")
+
+                        cost   = calculate_cost(prompt + translated_q, response, model)
+                        tokens = estimate_tokens(prompt + response)
+                        st.session_state.cost_log.append(
+                            {"cost": cost, "tokens": tokens,
+                             "timestamp": datetime.now().isoformat()}
+                        )
+
+                        st.session_state.query_log.append({
+                            "original":    prompt,
+                            "translated":  translated_q,
+                            "tools_called": [tc["name"] for tc in tool_calls]
+                        })
+
+                        st.session_state.messages.append({
+                            "role":            "assistant",
+                            "content":         response,
+                            "original_query":  prompt,
+                            "translated_query": translated_q,
+                            "tool_calls":      tool_calls,
+                            "sources":         [d.page_content[:300] for d in sources],
+                            "docs_scores":     docs_scores
+                        })
+                        
+                        # Force a rerun to update sidebar stats
+                        st.rerun()
+
+                    except ConnectionError as e:
+                        st.error(f"🌐 **Connection Error**: Unable to reach OpenAI API. Please check your internet connection.")
+                        logger.error(f"Connection error: {e}", exc_info=True)
+                    except TimeoutError as e:
+                        st.error(f"⏱️ **Timeout Error**: The request took too long. Please try again.")
+                        logger.error(f"Timeout error: {e}", exc_info=True)
+                    except ValueError as e:
+                        st.error(f"⚠️ **Input Error**: {str(e)}")
+                        logger.error(f"Value error: {e}", exc_info=True)
+                    except json.JSONDecodeError as e:
+                        st.error(f"📄 **Parsing Error**: Failed to process tool response. Please try again.")
+                        logger.error(f"JSON error: {e}", exc_info=True)
+                    except KeyError as e:
+                        st.error(f"🔑 **Configuration Error**: Missing required field: {str(e)}")
+                        logger.error(f"Key error: {e}", exc_info=True)
+                    except Exception as e:
+                        st.error(f"❌ **Unexpected Error**: {str(e)}")
+                        st.info("💡 If this persists, try refreshing the page or clearing your chat history.")
+                        logger.error(f"Unexpected error: {e}", exc_info=True)
+
+    # ANALYTICS TAB
+    with tab_analytics:
+        render_analytics_dashboard()
+
+    # ABOUT TAB
+    with tab_about:
+        st.markdown('<span class="section-header">ℹ️ About This Project</span>', unsafe_allow_html=True)
+        st.markdown("""
+        **AI Career Consultant** is a RAG-powered chatbot built with LangChain and Streamlit.
+
+        ### Core Features
+        | Feature | Implementation |
+        |---------|---------------|
+        | Vector Store | FAISS with OpenAI embeddings (cached) |
+        | Chunking | RecursiveCharacterTextSplitter (1000 tokens, 200 overlap) |
+        | Query Translation | Advanced RAG — query reformulated before retrieval |
+        | Tool Calling | LangChain 1.x `bind_tools()` + `ToolMessage` |
+        | Rate Limiting | 10 requests per 60 seconds |
+        | Cost Tracking | Per-message token and cost estimation |
+        | Security | Input sanitization against prompt injection |
+        | Conversation Memory | Auto-summarization for chats >10 messages |
+
+        ### Tools Available
+        | Tool | Description |
+        |------|-------------|
+        | `search_job_market_data` | Job demand, salary, required skills |
+        | `calculate_salary_range` | Salary percentiles by experience/location |
+        | `analyze_skills_gap` | Skills match % and learning path |
+
+        ### Improvements Implemented ✅
+        - **Environment Variables**: `.env` file support via `python-dotenv`
+        - **Document Upload**: Add custom knowledge via sidebar file uploader
+        - **Citation Scores**: Relevance percentages shown for each source
+        - **Conversation Summarization**: Prevents context window overflow
+        - **PDF Export**: Export conversations to PDF (requires `reportlab`)
+        - **User Preferences**: Persistent model and temperature settings
+        - **Input Sanitization**: Protection against prompt injection
+        - **Vectorstore Caching**: `@st.cache_resource` for faster startup
+
+        ### MCP Server Setup
+        ```bash
+        pip install mcp
+        python mcp_server.py
+        ```
+        Add to `.vscode/mcp.json`:
+        ```json
+        {
+          "servers": {
+            "career-tools": {
+              "command": "python",
+              "args": ["mcp_server.py"]
+            }
+          }
+        }
+        ```
+        """)
+
+
+if __name__ == "__main__":
+    main()
